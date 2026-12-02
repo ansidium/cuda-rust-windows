@@ -127,7 +127,7 @@ pub(crate) const PINNED_SOURCE_REPOSITORY: &str =
 // This source commit may intentionally precede the cargo-oxide CLI commit:
 // embedding a commit's own SHA is impossible. It must nevertheless contain
 // the complete backend and library migration for the selected compiler.
-pub(crate) const PINNED_SOURCE_REVISION: &str = "c3ac8a9626bab9f9043dc358d5b76b2b64fa721f";
+pub(crate) const PINNED_SOURCE_REVISION: &str = "71d41988f62623ed44a61b2e282a6807beaf43ad";
 
 struct BackendCacheLock {
     file: std::fs::File,
