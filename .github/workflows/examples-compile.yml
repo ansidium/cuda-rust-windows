@@ -441,6 +441,8 @@ jobs:
           export LIBRARY_PATH="${sysroot}/lib:${LIBRARY_PATH:-}"
           export LD_LIBRARY_PATH="${sysroot}/lib:${LD_LIBRARY_PATH:-}"
 
+          cargo build --locked -p cargo-oxide
+          export PATH="${CARGO_TARGET_DIR}/debug:${PATH}"
           cargo oxide setup
 
           for spec in \
