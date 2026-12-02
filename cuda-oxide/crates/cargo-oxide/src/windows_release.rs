@@ -12,6 +12,8 @@ use std::process::Command;
 /// Embedded downloader and installer registration helper.
 /// Its downloaded inputs must match the release publisher and signed manifest.
 const SCRIPT: &str = include_str!("windows_release.ps1");
+// Exit status reserved by the PowerShell helper for the initial archive's 404.
+const BACKEND_ARCHIVE_NOT_FOUND: i32 = 3;
 
 /// Selects the release operation independently of any Cargo project.
 /// Updating and rollback open the signed onni installer, then release the CLI.
@@ -63,7 +65,7 @@ pub fn run(action: Action, version: Option<&str>, download_only: bool) -> Result
 }
 
 /// Downloads only a backend whose signed metadata matches both dependency and rustc.
-/// Other platforms, source revisions and explicit source-only mode keep source builds.
+/// An unpublished archive, other source revisions and source-only mode use source builds.
 pub fn prebuilt(cache: &Path, revision: Option<&str>) -> Result<Option<PathBuf>, String> {
     if !supports_prebuilt(revision) {
         return Ok(None);
@@ -72,7 +74,9 @@ pub fn prebuilt(cache: &Path, revision: Option<&str>) -> Result<Option<PathBuf>,
     if !destination.is_dir() && std::env::var_os("CARGO_NET_OFFLINE").is_some_and(|v| v == "true") {
         return Ok(None);
     }
-    verify_directory(&destination)?;
+    if !verify_directory(&destination, true)? {
+        return Ok(None);
+    }
     let backend = destination.join("rustc_codegen_cuda.dll");
     if !backend.is_file() {
         return Err("verified backend was not installed".into());
@@ -83,12 +87,16 @@ pub fn prebuilt(cache: &Path, revision: Option<&str>) -> Result<Option<PathBuf>,
 /// Validates the signed side-by-side package before loading its compiler DLL.
 /// Callers first check that the project's resolved source matches the release.
 pub fn verify_packaged(backend: &Path) -> Result<(), String> {
-    verify_directory(backend.parent().ok_or("backend has no parent directory")?)
+    verify_directory(
+        backend.parent().ok_or("backend has no parent directory")?,
+        false,
+    )
+    .map(|_| ())
 }
 
 /// Verifies an existing package or installs it atomically into a new directory.
 /// The signed manifest binds the runtime commit, full rustc fingerprint and files.
-fn verify_directory(destination: &Path) -> Result<(), String> {
+fn verify_directory(destination: &Path, allow_missing_archive: bool) -> Result<bool, String> {
     let fingerprint = crate::backend::current_toolchain_fingerprint()
         .ok_or("could not identify rustc for the prebuilt backend")?;
     with_script(|cmd| {
@@ -106,16 +114,22 @@ fn verify_directory(destination: &Path) -> Result<(), String> {
             "-ExpectedRustc",
             &fingerprint,
         ]);
+        if allow_missing_archive {
+            cmd.arg("-AllowMissingArchive");
+        }
         let output = cmd
             .output()
             .map_err(|e| format!("could not download prebuilt backend: {e}"))?;
+        if allow_missing_archive && output.status.code() == Some(BACKEND_ARCHIVE_NOT_FOUND) {
+            return Ok(false);
+        }
         if !output.status.success() {
             return Err(format!(
                 "Signed Windows backend setup failed:\n{}\nSet CUDA_OXIDE_PREBUILT=0 to build from source.",
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        Ok(())
+        Ok(true)
     })
 }
 

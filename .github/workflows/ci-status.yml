@@ -21,7 +21,7 @@ name: CI status
 # workflow name to the trigger list and its file name to the loop below.
 on:
   workflow_run:
-    workflows: [CI, cutile-rs-pr, windows]
+    workflows: [CI, cutile-rs-pr, windows-fork]
     types: [completed]
     branches: [main]
 
@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for workflow in ci.yml cutile-rs.yml windows.yml; do
+          for workflow in ci.yml cutile-rs.yml windows-fork.yml; do
             verdict=none
             url=-
             while read -r id conclusion run_url; do

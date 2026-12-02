@@ -1,0 +1,194 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+---
+name: windows-fork
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly hosted no-GPU Windows canary.
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_cuda_compile:
+        description: "Run the best-effort Windows CUDA compile lane"
+        required: false
+        default: false
+        type: boolean
+      run_gpu_smoke:
+        description: "Run the self-hosted Windows GPU smoke lane"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: cuda-oxide
+    shell: pwsh
+
+jobs:
+  windows-msvc-no-gpu:
+    name: windows-latest MSVC no-GPU canary
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA toolkit
+        id: cuda-toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: "13.2.0"
+          method: local
+
+      - name: Configure Windows CUDA and libclang paths
+        shell: pwsh
+        run: |
+          $cudaPath = "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_HOME=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_TOOLKIT_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$cudaPath\lib\x64;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "INCLUDE=$cudaPath\include;$env:INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          if (Test-Path "$cudaPath\bin\x64") {
+            "$cudaPath\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Install libffi
+        shell: pwsh
+        run: ..\.github\scripts\install-libffi.ps1
+
+      - name: Test generator path provenance
+        run: cargo test --locked -p cuda-intrinsics-gen overlay_hash_uses_repository_relative_paths
+
+      - name: Test CUDA discovery and runtime loading
+        shell: pwsh
+        run: |
+          cargo test --locked -p cuda-toolkit-discovery
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p libnvvm-sys -- --include-ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p nvjitlink-sys -- --include-ignored --nocapture
+
+      - name: Build cargo-oxide
+        run: cargo build --locked -p cargo-oxide
+
+      - name: Test CLI and Windows release handling
+        run: |
+          cargo test --locked -p cargo-oxide
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File ..\release\windows\test-release.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test oxide-artifacts object feature
+        run: cargo test --locked --manifest-path crates/oxide-artifacts/Cargo.toml --features object
+
+      - name: Build codegen backend
+        run: .\target\debug\cargo-oxide.exe setup
+
+      - name: Compile vecadd
+        run: .\target\debug\cargo-oxide.exe build vecadd --materialize-cubin --arch sm_75
+
+  windows-cuda-compile:
+    name: Windows CUDA compile (manual best effort)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cuda_compile
+    runs-on: windows-latest
+    timeout-minutes: 90
+    continue-on-error: true
+
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA toolkit
+        id: cuda-toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: "13.2.0"
+          method: local
+
+      - name: Configure Windows CUDA and libclang paths
+        shell: pwsh
+        run: |
+          $cudaPath = "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_HOME=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_TOOLKIT_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$cudaPath\lib\x64;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "INCLUDE=$cudaPath\include;$env:INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          if (Test-Path "$cudaPath\bin\x64") {
+            "$cudaPath\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Install libffi
+        shell: pwsh
+        run: ..\.github\scripts\install-libffi.ps1
+
+      - name: Test CUDA discovery and runtime loading
+        shell: pwsh
+        run: |
+          cargo test --locked -p cuda-toolkit-discovery
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p libnvvm-sys -- --include-ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p nvjitlink-sys -- --include-ignored --nocapture
+
+      - name: Build cargo-oxide
+        run: cargo build --locked -p cargo-oxide
+
+      - name: Build codegen backend
+        run: .\target\debug\cargo-oxide.exe setup
+
+      - name: Compile vecadd
+        run: .\target\debug\cargo-oxide.exe build vecadd --materialize-cubin --arch sm_75
+
+  windows-gpu-smoke:
+    name: Windows GPU smoke (self-hosted best effort)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_smoke
+    runs-on: [self-hosted, Windows, X64, cuda-oxide-gpu]
+    timeout-minutes: 90
+    continue-on-error: true
+
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Run PowerShell smoke test
+        shell: pwsh
+        run: .\scripts\smoketest.ps1

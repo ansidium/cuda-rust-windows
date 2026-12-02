@@ -10,7 +10,8 @@ param(
     [string]$ExpectedRustc = '',
     [string]$Archive = '',
     [switch]$AddPath,
-    [switch]$DownloadOnly
+    [switch]$DownloadOnly,
+    [switch]$AllowMissingArchive
 )
 
 Set-StrictMode -Version Latest
@@ -60,7 +61,7 @@ function Copy-ReleaseStream([IO.Stream]$Source, [IO.Stream]$Target, [long]$Limit
     return $total
 }
 
-function Get-ReleaseFile([string]$Url, [string]$Path) {
+function Get-ReleaseFile([string]$Url, [string]$Path, [switch]$AllowMissing) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $uri = [uri]$Url
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -96,7 +97,18 @@ function Get-ReleaseFile([string]$Url, [string]$Path) {
                 if ($null -ne $target) { $target.Dispose() }
                 $source.Dispose()
             }
-            return
+            return $true
+        } catch [Net.WebException] {
+            $failedResponse = $_.Exception.Response
+            try {
+                if ($AllowMissing -and $redirects -eq 0 -and $failedResponse -is [Net.HttpWebResponse] -and
+                    $failedResponse.StatusCode -eq [Net.HttpStatusCode]::NotFound) {
+                    return $false
+                }
+                throw
+            } finally {
+                if ($null -ne $failedResponse) { $failedResponse.Dispose() }
+            }
         } finally {
             if ($null -ne $response) { $response.Dispose() }
             $request.Abort()
@@ -235,8 +247,11 @@ function Invoke-WindowsRelease {
             else {
                 $name = "cuda-oxide-v$Version-x86_64-pc-windows-msvc.zip"
                 $url = "$script:Repository/releases/download/windows-v$Version/$name"
-                Get-ReleaseFile $url $zip
-                Get-ReleaseFile "$url.sha256" "$zip.sha256"
+                if (-not (Get-ReleaseFile $url $zip -AllowMissing:$AllowMissingArchive)) {
+                    # The CLI builds from source when the release archive has not been published.
+                    exit 3
+                }
+                $null = Get-ReleaseFile "$url.sha256" "$zip.sha256"
                 $expected = ([IO.File]::ReadAllText("$zip.sha256") -split '\s+')[0]
                 if ($expected -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Archive checksum mismatch.' }
             }
@@ -272,7 +287,7 @@ function Invoke-WindowsRelease {
     $setup = Join-Path $downloadRoot $name
     $temporary = "$setup.$([guid]::NewGuid().ToString('N')).exe"
     try {
-        Get-ReleaseFile "$script:Repository/releases/download/windows-v$Version/$name" $temporary
+        $null = Get-ReleaseFile "$script:Repository/releases/download/windows-v$Version/$name" $temporary
         Assert-Publisher $temporary
         $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($temporary)
         if ($info.ProductName -ne 'CUDA Rust Windows' -or $info.ProductVersion -notin @($Version, "$Version.0")) { throw 'The signed installer belongs to another product or version.' }

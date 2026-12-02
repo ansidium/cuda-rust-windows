@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/ansidium/cuda-rust-windows/actions/workflows/ci-status.yml"><img alt="Build" src="https://github.com/ansidium/cuda-rust-windows/actions/workflows/ci-status.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/ansidium/cuda-rust-windows/actions/workflows/windows.yml"><img alt="Windows" src="https://github.com/ansidium/cuda-rust-windows/actions/workflows/windows.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/ansidium/cuda-rust-windows/actions/workflows/windows-fork.yml"><img alt="Windows" src="https://github.com/ansidium/cuda-rust-windows/actions/workflows/windows-fork.yml/badge.svg?branch=main"></a>
   <a href="https://ansidium.github.io/cuda-rust-windows/"><img alt="Docs" src="https://img.shields.io/badge/docs-latest-blue.svg"></a>
   <br><br>
   <img src="cuda-oxide/assets/cuda-rust-windows-banner.png" alt="cuda-rust: Rust CUDA kernels on Windows MSVC" width="900">
@@ -57,7 +57,7 @@ and API changes.
 |  | cuda-oxide (SIMT) | cutile-rs (Tile) |
 | --- | --- | --- |
 | Feels familiar to | CUDA C++ programmers: threads, blocks, shared memory | NumPy or PyTorch programmers: ndarray / tensor operations on multi-dimensional tiles |
-| Safety | Data-race freedom for disjoint slice accesses; you control thread synchronization and shared memory | Data-race freedom by construction within a kernel: no explicit thread indexing, shared memory, or synchronization |
+| Safety | Data-race freedom for disjoint slice accesses via Rust types, plus optional compile-time Lean 4 verification (`#[verify]`, preview) for shared memory, barriers, and async ops | Data-race freedom by construction within a kernel: no explicit thread indexing, shared memory, or synchronization |
 | Indexing | Explicit thread/block indices | Implicit via partitions |
 | Compiles | Ahead of time, Rust → PTX | JIT at first launch, Rust → Tile IR → cubin |
 | Toolchain | Pinned stable Rust (`1.99.1`), managed by `cargo oxide` | Stable Rust 1.89 or newer |

@@ -21,6 +21,8 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(sha256_bytes(&bytes))
 }
 
+/// Normalizes CRLF (`\r\n`) byte sequences to LF (`\n`) while borrowing LF
+/// slices without allocation and preserving standalone `\r` bytes verbatim.
 pub fn canonical_text_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
     if !bytes.windows(2).any(|pair| pair == b"\r\n") {
         return Cow::Borrowed(bytes);
@@ -40,6 +42,8 @@ pub fn canonical_text_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(normalized)
 }
 
+/// Computes the SHA-256 digest of a text file after normalizing CRLF line
+/// endings to LF so hashes match across Linux and Windows checkouts.
 pub fn sha256_text_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok(sha256_bytes(&canonical_text_bytes(&bytes)))
@@ -85,10 +89,19 @@ pub fn check_contents(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+/// Formats generated Rust source text through `rustfmt` with Unix LF line
+/// endings so generated files match byte-for-byte on both Linux and Windows.
 pub fn rustfmt_source(source: &str) -> Result<String> {
     let rustfmt = std::env::var_os("RUSTFMT").unwrap_or_else(|| "rustfmt".into());
     let mut child = Command::new(&rustfmt)
-        .args(["--emit", "stdout", "--edition", "2024"])
+        .args([
+            "--emit",
+            "stdout",
+            "--edition",
+            "2024",
+            "--config",
+            "newline_style=Unix",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -122,8 +135,19 @@ fn temporary_sibling(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{canonical_text_bytes, rustfmt_source};
 
+    /// Verifies that `rustfmt_source` normalizes output to LF (`\n`) rather
+    /// than emitting host-native CRLF (`\r\n`) on Windows checkouts.
+    #[test]
+    fn rustfmt_source_always_emits_unix_newlines() {
+        let formatted = rustfmt_source("pub fn f() {\r\n    let _x = 1;\r\n}\r\n").unwrap();
+        assert!(formatted.contains('\n'));
+        assert!(!formatted.contains('\r'));
+    }
+
+    /// Verifies that CRLF pairs are rewritten to LF while already-LF input is
+    /// returned unchanged.
     #[test]
     fn canonical_text_bytes_normalizes_windows_line_endings() {
         assert_eq!(
@@ -136,6 +160,7 @@ mod tests {
         );
     }
 
+    /// Verifies that standalone `\r` bytes not followed by `\n` are preserved.
     #[test]
     fn canonical_text_bytes_preserves_lone_carriage_returns() {
         assert_eq!(

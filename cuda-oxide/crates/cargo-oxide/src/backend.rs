@@ -233,6 +233,23 @@ pub fn codegen_crate_path(workspace_root: &Path) -> PathBuf {
 /// 5. Cache matching the project's resolved dependency
 /// 6. Build from that dependency, or fetch the pinned fork revision
 pub fn find_or_build_backend(workspace_root: &Path, configured_backend: Option<&Path>) -> PathBuf {
+    find_or_build_backend_inner(workspace_root, configured_backend, false)
+}
+
+/// Same as [`find_or_build_backend`], keeping `stdout` clean for commands whose
+/// primary output is machine- or user-inspected artifact text (`lean-export`).
+pub fn find_or_build_backend_quiet_stdout(
+    workspace_root: &Path,
+    configured_backend: Option<&Path>,
+) -> PathBuf {
+    find_or_build_backend_inner(workspace_root, configured_backend, true)
+}
+
+fn find_or_build_backend_inner(
+    workspace_root: &Path,
+    configured_backend: Option<&Path>,
+    quiet_stdout: bool,
+) -> PathBuf {
     let host_target = active_host_target();
     let backend_filename = backend_filename_for_target(&host_target);
 
@@ -276,7 +293,7 @@ pub fn find_or_build_backend(workspace_root: &Path, configured_backend: Option<&
                 .as_ref()
                 .is_some_and(|source| source.rev() != Some(PINNED_SOURCE_REVISION))
             {
-                return backend_for_dependency(source);
+                return backend_for_dependency(source, quiet_stdout);
             }
             if let Err(error) = crate::windows_release::verify_packaged(&packaged_backend) {
                 eprintln!("Error: {error}");
@@ -289,11 +306,11 @@ pub fn find_or_build_backend(workspace_root: &Path, configured_backend: Option<&
     // 4. Local repo
     let codegen_crate = codegen_crate_path(workspace_root);
     if codegen_crate.is_dir() {
-        return build_backend_from_source(&codegen_crate);
+        return build_backend_from_source_in_inner(&codegen_crate, None, quiet_stdout);
     }
 
     // Standalone projects build the backend from their resolved dependency.
-    standalone_backend(workspace_root)
+    standalone_backend(workspace_root, quiet_stdout)
 }
 
 /// Backend for a project outside the repository (discovery steps 4 and 5).
@@ -302,8 +319,8 @@ pub fn find_or_build_backend(workspace_root: &Path, configured_backend: Option<&
 /// the checkout Cargo made for the `cuda-device` / `cuda-host` dependency, and
 /// the shared cache is reused only when it records that same commit. See the
 /// module-level comment ("The backend follows the dependency").
-fn standalone_backend(project_dir: &Path) -> PathBuf {
-    backend_for_dependency(resolve_standalone_dependency(project_dir))
+fn standalone_backend(project_dir: &Path, quiet_stdout: bool) -> PathBuf {
+    backend_for_dependency(resolve_standalone_dependency(project_dir), quiet_stdout)
 }
 
 /// Resolves the project's cuda-oxide dependency, fetching and writing
@@ -326,11 +343,11 @@ fn resolve_standalone_dependency(project_dir: &Path) -> Option<DependencySource>
 
 /// Resolves a dependency backend under the shared cache lock.
 /// Path dependencies build in their own checkout and never clear this cache.
-fn backend_for_dependency(source: Option<DependencySource>) -> PathBuf {
+fn backend_for_dependency(source: Option<DependencySource>, quiet_stdout: bool) -> PathBuf {
     if let Some(source) = &source {
         refuse_unloadable_backend(source.checkout(), &source.describe());
         if source.rev().is_none() {
-            return build_backend_from_source(&source.codegen_crate());
+            return build_backend_from_source_in_inner(&source.codegen_crate(), None, quiet_stdout);
         }
     }
 
@@ -353,22 +370,17 @@ fn backend_for_dependency(source: Option<DependencySource>) -> PathBuf {
         ) {
             return cached;
         }
+        if let Some(backend) = crate::windows_release::prebuilt(cache_dir, expected_rev)
+            .unwrap_or_else(|error| {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            })
+        {
+            return backend;
+        }
         match &source {
-            _ if crate::windows_release::supports_prebuilt(expected_rev) => {
-                match crate::windows_release::prebuilt(cache_dir, expected_rev) {
-                    Ok(Some(backend)) => backend,
-                    Ok(None) => match &source {
-                        Some(source) => build_and_cache(source, cache_dir),
-                        None => auto_fetch_and_build(cache_dir, &backend_filename),
-                    },
-                    Err(error) => {
-                        eprintln!("Error: {error}");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            Some(source) => build_and_cache(source, cache_dir),
-            None => auto_fetch_and_build(cache_dir, &backend_filename),
+            Some(source) => build_and_cache(source, cache_dir, quiet_stdout),
+            None => auto_fetch_and_build(cache_dir, &backend_filename, quiet_stdout),
         }
     })
     .unwrap_or_else(|error| {
@@ -380,7 +392,7 @@ fn backend_for_dependency(source: Option<DependencySource>) -> PathBuf {
 /// Builds the backend from the dependency's checkout and installs it into the
 /// shared cache with its commit recorded. The caller has already run
 /// [`refuse_unloadable_backend`] for this checkout.
-fn build_and_cache(source: &DependencySource, cache_dir: &Path) -> PathBuf {
+fn build_and_cache(source: &DependencySource, cache_dir: &Path, quiet_stdout: bool) -> PathBuf {
     let backend_filename = backend_filename_for_target(&active_host_target());
     eprintln!(
         "Building the cuda-oxide backend from {}...",
@@ -389,7 +401,11 @@ fn build_and_cache(source: &DependencySource, cache_dir: &Path) -> PathBuf {
     let codegen_crate = source.codegen_crate();
     // The build tree goes beside the cache, not into Cargo's checkout: one
     // place cargo-oxide owns, shared by every commit's dependency builds.
-    let built_so = build_backend_from_source_in(&codegen_crate, Some(&cache_dir.join("target")));
+    let built_so = build_backend_from_source_in_inner(
+        &codegen_crate,
+        Some(&cache_dir.join("target")),
+        quiet_stdout,
+    );
     let so_path = install_backend_into(
         cache_dir,
         &backend_filename,
@@ -1085,7 +1101,8 @@ fn clear_cache_contents(cache_dir: &Path, backend_filename: &str) {
 /// Rebuild the backend for the project in `project_dir` (external projects):
 /// from the commit its cuda-oxide dependency resolves to, in place for a path
 /// dependency, or from a fresh `main` clone without any dependency. The shared
-/// cache is cleared first whenever the project uses it.
+/// cache is cleared first whenever the project uses it. Also prebuilds the
+/// Lean 4 proof library (`oxide-proofs-preview`) when `lake` is installed.
 ///
 /// Returns the path to the freshly built `.so`.
 pub fn refresh_cached_backend(project_dir: &Path) -> PathBuf {
@@ -1104,7 +1121,124 @@ pub fn refresh_cached_backend(project_dir: &Path) -> PathBuf {
             std::process::exit(1);
         });
     }
-    backend_for_dependency(source)
+    let dep_codegen_crate = source.as_ref().map(DependencySource::codegen_crate);
+    let so_path = backend_for_dependency(source, false);
+    if let Some(codegen_crate) = dep_codegen_crate
+        .or_else(|| cache_directory().map(|dir| codegen_crate_path(&dir.join("src"))))
+    {
+        prebuild_lean_proofs_for_codegen_crate(&codegen_crate);
+    }
+    so_path
+}
+
+/// Locate the `oxide-proofs-preview` Lean 4 package directory sibling to
+/// `crates/rustc-codegen-cuda` inside a SIMT workspace or checkout.
+pub fn lean_package_dir_for_codegen_crate(codegen_crate: &Path) -> Option<PathBuf> {
+    let candidate = codegen_crate
+        .parent()?
+        .parent()?
+        .join("oxide-proofs-preview");
+    (candidate.join("lakefile.toml").is_file() || candidate.join("lakefile.lean").is_file())
+        .then_some(candidate)
+}
+
+/// Locate the `lake` executable on `paths` (`PATH`) or inside `elan_home` /
+/// `~/.elan/bin` when Lean 4 is installed on the host.
+pub(crate) fn find_lake_executable_with_env(
+    paths: Option<&OsStr>,
+    elan_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let lake_name = if cfg!(windows) { "lake.exe" } else { "lake" };
+    if let Some(paths) = paths {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(lake_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let elan_dir = elan_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".elan")))?;
+    let candidate = elan_dir.join("bin").join(lake_name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Outcome of prebuilding `oxide-proofs-preview` with `lake build`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeanPrebuildOutcome {
+    /// No `oxide-proofs-preview` directory or `lake` executable was found.
+    Skipped,
+    /// `lake build` succeeded in `lean_dir`.
+    Built(PathBuf),
+    /// `lake build` returned an error (non-fatal during `setup` / `update`).
+    Failed { lean_dir: PathBuf, reason: String },
+}
+
+/// Run `lake build` in the `oxide-proofs-preview` directory corresponding to
+/// `codegen_crate` when `lake` is available.
+pub(crate) fn prebuild_lean_proofs_with_lake(
+    codegen_crate: &Path,
+    lake: Option<&Path>,
+) -> LeanPrebuildOutcome {
+    let (Some(lean_dir), Some(lake)) = (lean_package_dir_for_codegen_crate(codegen_crate), lake)
+    else {
+        return LeanPrebuildOutcome::Skipped;
+    };
+    match Command::new(lake)
+        .arg("build")
+        .current_dir(&lean_dir)
+        .output()
+    {
+        Ok(output) if output.status.success() => LeanPrebuildOutcome::Built(lean_dir),
+        Ok(output) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            LeanPrebuildOutcome::Failed {
+                lean_dir,
+                reason: combined.trim().to_string(),
+            }
+        }
+        Err(error) => LeanPrebuildOutcome::Failed {
+            lean_dir,
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// Prebuild the Lean 4 formal-verification library (`oxide-proofs-preview`)
+/// during `cargo oxide setup` / `cargo oxide update` when `lake` is installed.
+///
+/// Lean 4 is only needed for `#[verify(...)]` kernels, so missing `lake` is a
+/// silent no-op and a failed `lake build` emits a warning without aborting
+/// Rust backend setup.
+pub fn prebuild_lean_proofs_for_codegen_crate(codegen_crate: &Path) {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let lake = find_lake_executable_with_env(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ELAN_HOME").as_deref(),
+        home.as_deref(),
+    );
+    if lake.is_some() && lean_package_dir_for_codegen_crate(codegen_crate).is_some() {
+        println!();
+        println!("Building Lean 4 proof library (oxide-proofs-preview)...");
+    }
+    match prebuild_lean_proofs_with_lake(codegen_crate, lake.as_deref()) {
+        LeanPrebuildOutcome::Skipped => {}
+        LeanPrebuildOutcome::Built(lean_dir) => {
+            println!("✓ Lean 4 proof library ready: {}", lean_dir.display());
+        }
+        LeanPrebuildOutcome::Failed { lean_dir, reason } => {
+            eprintln!(
+                "Warning: `lake build` failed in {} (only needed for #[verify] kernels): {reason}",
+                lean_dir.display()
+            );
+        }
+    }
 }
 
 /// The dependency a refresh of `project_dir` rebuilds from, and whether the
@@ -1148,7 +1282,17 @@ pub fn build_backend_from_source(codegen_crate: &Path) -> PathBuf {
 /// delete to reclaim the space, instead of a build tree inside Cargo's
 /// checkout that nothing ever cleans up.
 pub fn build_backend_from_source_in(codegen_crate: &Path, target_dir: Option<&Path>) -> PathBuf {
-    println!("Building rustc-codegen-cuda backend...");
+    build_backend_from_source_in_inner(codegen_crate, target_dir, false)
+}
+
+fn build_backend_from_source_in_inner(
+    codegen_crate: &Path,
+    target_dir: Option<&Path>,
+    quiet_stdout: bool,
+) -> PathBuf {
+    if !quiet_stdout {
+        println!("Building rustc-codegen-cuda backend...");
+    }
     // The application build still honors these (codegen_env.rs folds them
     // into the composed flags), so say once why the backend build does not.
     let ambient_flags_present = [
@@ -1159,12 +1303,15 @@ pub fn build_backend_from_source_in(codegen_crate: &Path, target_dir: Option<&Pa
     .iter()
     .any(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()));
     if ambient_flags_present {
-        println!(
-            "  note: ambient RUSTFLAGS are ignored for the backend dylib (its \
+        let note = "  note: ambient RUSTFLAGS are ignored for the backend dylib (its \
              digest keys every build cache); they still apply to application \
              builds. For custom backend flags, build crates/rustc-codegen-cuda \
-             manually and point CUDA_OXIDE_BACKEND at the result."
-        );
+             manually and point CUDA_OXIDE_BACKEND at the result.";
+        if quiet_stdout {
+            eprintln!("{note}");
+        } else {
+            println!("{note}");
+        }
     }
 
     let host_target = active_host_target();
@@ -1186,11 +1333,14 @@ pub fn build_backend_from_source_in(codegen_crate: &Path, target_dir: Option<&Pa
 
     render_cargo_diagnostics(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.is_empty() {
+    if !stderr.is_empty() && !quiet_stdout {
         eprint!("{stderr}");
     }
 
     if !output.status.success() {
+        if quiet_stdout && !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
         eprintln!("Failed to build rustc-codegen-cuda");
         std::process::exit(output.status.code().unwrap_or(1));
     }
@@ -1207,7 +1357,9 @@ pub fn build_backend_from_source_in(codegen_crate: &Path, target_dir: Option<&Pa
         );
         std::process::exit(1);
     }
-    println!("✓ Backend built: {}", so_path.display());
+    if !quiet_stdout {
+        println!("✓ Backend built: {}", so_path.display());
+    }
     so_path
 }
 
@@ -1515,7 +1667,7 @@ fn dirs_path_from_env(
 /// This is the last-resort discovery path for external users who don't have
 /// the repo checked out locally. Only the exact pinned commit is fetched at
 /// depth one; a moving default branch never participates in the build.
-fn auto_fetch_and_build(cache_dir: &Path, backend_filename: &str) -> PathBuf {
+fn auto_fetch_and_build(cache_dir: &Path, backend_filename: &str, quiet_stdout: bool) -> PathBuf {
     let src_dir = cache_dir.join("src");
     let backend_path = cache_dir.join(backend_filename);
 
@@ -1539,7 +1691,7 @@ fn auto_fetch_and_build(cache_dir: &Path, backend_filename: &str) -> PathBuf {
 
     refuse_unloadable_backend(&src_dir, "the pinned cuda-oxide checkout");
     let codegen_crate = codegen_crate_path(&src_dir);
-    let built_backend = build_backend_from_source(&codegen_crate);
+    let built_backend = build_backend_from_source_in_inner(&codegen_crate, None, quiet_stdout);
     if built_backend.exists() {
         install_backend_into(
             cache_dir,
@@ -2384,18 +2536,19 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_contents_removes_so_src_tree_and_commit_record() {
+    fn clear_cache_contents_removes_backend_src_tree_and_commit_record() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let filename = backend_filename_for_target(&active_host_target());
+        let host_backend = dir.join(&filename);
         let src = dir.join("src/crates/rustc-codegen-cuda");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(&so, b"old").unwrap();
+        std::fs::write(&host_backend, b"old").unwrap();
         std::fs::write(src.join("lib.rs"), b"fn main() {}").unwrap();
         std::fs::write(dir.join(SOURCE_REV_FILE), "aaaa1111").unwrap();
 
-        clear_cache_contents(&dir, "librustc_codegen_cuda.so");
+        clear_cache_contents(&dir, &filename);
 
-        assert!(!so.exists());
+        assert!(!host_backend.exists());
         assert!(!dir.join("src").exists());
         assert!(
             !dir.join(SOURCE_REV_FILE).exists(),
@@ -2902,11 +3055,12 @@ mod tests {
     fn a_failed_rename_removes_the_temporary_copy() {
         let dir = tempdir();
         let cache = dir.join("cache");
-        std::fs::create_dir_all(cache.join("librustc_codegen_cuda.so").join("occupied")).unwrap();
+        let cached_name = backend_filename_for_target(&active_host_target());
+        std::fs::create_dir_all(cache.join(&cached_name).join("occupied")).unwrap();
         let source = dir.join("built.so");
         std::fs::write(&source, b"built").unwrap();
 
-        install_backend_into(&cache, "librustc_codegen_cuda.so", &source, &dir, None)
+        install_backend_into(&cache, &cached_name, &source, &dir, None)
             .expect_err("installing over a directory must fail");
         assert_eq!(
             unexpected_cache_entries(&cache),
@@ -3731,7 +3885,9 @@ mod tests {
 
     /// Names in `cache` other than the backend and the two records beside it.
     fn unexpected_cache_entries(cache: &Path) -> Vec<String> {
+        let backend_filename = backend_filename_for_target(&active_host_target());
         let known = [
+            backend_filename.as_str(),
             "librustc_codegen_cuda.so",
             TOOLCHAIN_FINGERPRINT_FILE,
             SOURCE_REV_FILE,

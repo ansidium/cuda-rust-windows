@@ -42,6 +42,8 @@ fn overloaded_symbols_require_distinct_resolved_identities() {
     assert!(error.to_string().contains("duplicate resolved LLVM symbol"));
 }
 
+/// Verifies that overlay shard hashing feeds forward-slash repository-relative
+/// paths (`intrinsics/...`) rather than OS `PathBuf` separators (`\` on Windows).
 #[test]
 fn overlay_hash_uses_repository_relative_paths() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
