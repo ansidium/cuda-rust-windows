@@ -41,14 +41,11 @@ New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
 $manifest = [ordered]@{
     name = "cuda-oxide-ci-libffi"
     "version-string" = "0.0.0"
+    # Pin the built-in registry for hosted runners whose vcpkg requires a baseline.
+    "builtin-baseline" = "d7174ea7ca8398c3aa270ce7d8e48470913fd71b"
     dependencies = @("libffi")
 } | ConvertTo-Json -Depth 4
 $manifest | Set-Content -LiteralPath (Join-Path $manifestRoot "vcpkg.json") -Encoding utf8
-
-& $vcpkg x-update-baseline --add-initial-baseline "--x-manifest-root=$manifestRoot"
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
-}
 
 & $vcpkg install --triplet x64-windows "--x-manifest-root=$manifestRoot" "--x-install-root=$installRoot"
 if ($LASTEXITCODE -ne 0) {
