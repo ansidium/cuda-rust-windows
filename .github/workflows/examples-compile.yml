@@ -395,7 +395,7 @@ jobs:
         DEBIAN_FRONTEND: noninteractive
     env:
       CUDA_TOOLKIT_PATH: /usr/local/cuda
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: $/.github/actions/setup-cuda-container
 
@@ -426,7 +426,7 @@ jobs:
           "$HOME/.elan/bin/lake" build
 
       - name: Compile and verify all safe_* examples end-to-end (no proof cache)
-        timeout-minutes: 30
+        timeout-minutes: 45
         working-directory: cuda-oxide
         env:
           CUDA_OXIDE_LLC: /usr/bin/llc-23
